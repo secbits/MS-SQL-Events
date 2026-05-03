@@ -1,0 +1,252 @@
+# MS SQL Server — Application Log Audit Event IDs
+
+> **Sentinel table:** `Event` &nbsp;·&nbsp; **EventLog:** `Application` &nbsp;·&nbsp; **Source:** `MSSQLSERVER`
+
+> [!CAUTION]
+> **EventID 33204 / 33092** — Audit write failure or pause = audit gap. No records written until resolved. Attackers may induce this deliberately.
+
+> [!NOTE]
+> **EventID 33205** is the sole carrier for all SQL Server Audit action records. Differentiate actions by the `action_id` field embedded in the `EventData` XML.
+
+---
+
+## Contents
+
+- [§1 — Audit Infrastructure Events](#1--audit-infrastructure-events)
+- [§2 — Login & Authentication Events](#2--login--authentication-events)
+- [§3 — Event 33205: action\_id Codes](#3--event-33205-action_id-codes)
+- [§4 — Event 33205: EventData Field Map](#4--event-33205-eventdata-field-map)
+- [§5 — Audit Action Groups (tiered)](#5--audit-action-groups-tiered)
+- [§6 — class\_type Codes](#6--class_type-codes)
+- [§7 — Sentinel KQL](#7--sentinel-kql)
+
+---
+
+## §1 — Audit Infrastructure Events
+
+| Event ID | Source | Description | Tier | Detection Note |
+|----------|--------|-------------|------|----------------|
+| `33205` | `MSSQLSERVER` | SQL Server Audit — action record | 🔵 INFO | Core audit event. All action types share this ID; filter on `action_id` |
+| `33204` | `MSSQLSERVER` | Audit cannot write to the log — records being lost | 🔴 CRIT | Disk full / permissions issue. Audit gap begins. Alert immediately |
+| `33092` | `MSSQLSERVER` | SQL Server Audit paused | 🔴 CRIT | Gap in audit trail. Possible tampering if not preceded by planned maintenance |
+| `33091` | `MSSQLSERVER` | SQL Server Audit failed to initialize | 🟠 HIGH | Audit spec misconfiguration or permissions error at service startup |
+| `33090` | `MSSQLSERVER` | SQL Server Audit starting (ON\_FAILURE action triggered) | 🔵 INFO | Appears at SQL service start; baseline for audit-active periods |
+
+---
+
+## §2 — Login & Authentication Events
+
+| Event ID | Source | Description | Tier | Detection Note |
+|----------|--------|-------------|------|----------------|
+| `18456` | `MSSQLSERVER` | Login failed for user *(state code in message)* | 🟠 HIGH | State 5/6 = user unknown; state 8 = bad password; state 38 = db not found |
+| `18452` | `MSSQLSERVER` | Login failed — login from untrusted domain / cannot use Windows auth | 🟠 HIGH | NTLM downgrade / misconfigured Kerberos; lateral movement indicator |
+| `18470` | `MSSQLSERVER` | Login failed — account is disabled | 🟡 MED | Credential stuffing or stale service account usage |
+| `17142` | `MSSQLSERVER` | SQL Server is pausing — no new connections allowed | 🟡 MED | Correlate with DoS or resource exhaustion during incident |
+| `17148` | `MSSQLSERVER` | SQL Server is terminating due to 'stop' request | 🟡 MED | Unexpected shutdown → audit gap; correlate with System log EventID 7036 |
+
+---
+
+## §3 — Event 33205: action\_id Codes
+
+All SQL Server Audit records share EventID `33205`. The `action_id` field (4-char string in the EventData XML) identifies what occurred.
+
+### Auth & Audit
+
+| action\_id | Action | Category |
+|------------|--------|----------|
+| `LGS` | Login succeeded | Auth |
+| `LGF` | Login failed | 🔴 Auth |
+| `LGO` | Logout | Auth |
+| `LGIS` | Login succeeded — SQL auth | 🟠 Auth |
+| `LGIF` | Login failed — SQL auth | 🔴 Auth |
+| `CNAU` | Connection changed (audit session) | Audit |
+| `AUSC` | Audit session change | Audit |
+| `AUSF` | Audit specification altered / failed | 🔴 Audit |
+
+### DML
+
+| action\_id | Action | Category |
+|------------|--------|----------|
+| `SL` | SELECT | DML |
+| `IN` | INSERT | DML |
+| `UP` | UPDATE | DML |
+| `DL` | DELETE | DML |
+| `EX` | EXECUTE | DML |
+
+### DDL
+
+| action\_id | Action | Category |
+|------------|--------|----------|
+| `CR` | CREATE | DDL |
+| `AL` | ALTER | DDL |
+| `DR` | DROP | DDL |
+
+### Permissions & Role Membership
+
+| action\_id | Action | Category |
+|------------|--------|----------|
+| `GRT` | GRANT permission | Permission |
+| `RVK` | REVOKE permission | Permission |
+| `DNY` | DENY permission | Permission |
+| `ADDM` | Add member to role | 🟠 Permission |
+| `DBRM` | Drop member from role | Permission |
+
+---
+
+## §4 — Event 33205: EventData Field Map
+
+The `EventData` column in the `Event` table contains an XML blob. Fields relevant for detection and triage:
+
+| Field (XML element) | Type | Description / Hunt Value |
+|---------------------|------|--------------------------|
+| `action_id` | `string(4)` | What happened — primary filter (see §3) |
+| `succeeded` | `bool` | `true` / `false` — failed actions with `succeeded=false` are high-signal |
+| `server_principal_name` | `string` | WHO — login/user performing the action |
+| `session_server_principal_name` | `string` | Original login for the session (differs on `EXECUTE AS`) |
+| `database_name` | `string` | Target database |
+| `schema_name` | `string` | Target schema |
+| `object_name` | `string` | Target table / object / procedure |
+| `class_type` | `string(2)` | Object class — see §6 (`U`=table, `P`=proc, `LX`=login…) |
+| `statement` | `nvarchar` | SQL statement text (requires BATCH / STATEMENT tracking enabled) |
+| `server_instance_name` | `string` | SQL instance — useful in multi-instance environments |
+| `additional_information` | `XML` | Extended data — linked server name, linked login, etc. |
+| `session_id` | `int` | SPID — correlate with DMV data during live IR |
+
+---
+
+## §5 — Audit Action Groups (tiered)
+
+| Audit Action Group | Tier | Maps to action\_id |
+|--------------------|------|-------------------|
+| `FAILED_LOGIN_GROUP` | 🔴 T1 | `LGF`, `LGIF` |
+| `SUCCESSFUL_LOGIN_GROUP` | 🟠 T1 | `LGS`, `LGIS` |
+| `AUDIT_CHANGE_GROUP` | 🔴 T1 | `AUSC`, `AUSF` |
+| `SERVER_ROLE_MEMBER_CHANGE_GROUP` | 🟠 T1 | `ADDM`, `DBRM` |
+| `DATABASE_ROLE_MEMBER_CHANGE_GROUP` | 🟠 T1 | `ADDM`, `DBRM` |
+| `DATABASE_PERMISSION_CHANGE_GROUP` | 🟠 T1 | `GRT`, `RVK`, `DNY` |
+| `USER_CHANGE_PASSWORD_GROUP` | 🟠 T1 | `LGSD`, `PWCS` |
+| `LOGOUT_GROUP` | 🔵 T2 | `LGO` |
+| `SCHEMA_OBJECT_ACCESS_GROUP` | 🟡 T2 | `SL`, `IN`, `UP`, `DL`, `EX` |
+| `DATABASE_OBJECT_ACCESS_GROUP` | 🟡 T2 | `SL`, `IN`, `UP`, `DL` |
+| `SCHEMA_OBJECT_CHANGE_GROUP` | 🟡 T2 | `CR`, `AL`, `DR` on schema objects |
+| `BATCH_COMPLETED_GROUP` | 🔵 T3 | `ESQL` *(high volume — use with filters)* |
+
+> **T1** = mandatory baseline · **T2** = recommended · **T3** = targeted / noisy
+
+---
+
+## §6 — class\_type Codes
+
+Object class within EventID 33205 `EventData`:
+
+| class\_type | Object Class | class\_type | Object Class | class\_type | Object Class |
+|-------------|-------------|-------------|-------------|-------------|-------------|
+| `U` | User table | `P` | Stored procedure | `LX` | Login (server-level) |
+| `V` | View | `FN` | Scalar function | `SL` | Security login |
+| `S` | System table | `X` | Extended stored proc | `SR` | Server role |
+| `SO` | Sequence object | `SQ` | Service queue | `DR` | Database role |
+
+---
+
+## §7 — Sentinel KQL
+
+### Parse EventID 33205 — extract audit fields from EventData XML
+
+```kql
+Event
+| where EventLog == "Application"
+| where Source == "MSSQLSERVER"
+| where EventID == 33205
+| extend xml = parse_xml(EventData)
+| extend
+    action_id  = tostring(xml.DataItem.EventData.action_id),
+    succeeded  = tostring(xml.DataItem.EventData.succeeded),
+    principal  = tostring(xml.DataItem.EventData.server_principal_name),
+    database   = tostring(xml.DataItem.EventData.database_name),
+    obj        = tostring(xml.DataItem.EventData.object_name),
+    class_type = tostring(xml.DataItem.EventData.class_type),
+    statement  = tostring(xml.DataItem.EventData.statement),
+    instance   = tostring(xml.DataItem.EventData.server_instance_name)
+| project TimeGenerated, action_id, succeeded, principal, database, obj, class_type, statement, instance
+```
+
+> **Note:** The `parse_xml` XPath (`xml.DataItem.EventData.*`) may vary depending on whether ingestion is via AMA (DCR) or legacy MMA agent. Validate against a raw `EventData` sample in your workspace before deploying.
+
+---
+
+### Detect audit gap events (NRT rule candidate)
+
+```kql
+// Audit gap detection — alert on these immediately
+Event
+| where EventLog == "Application"
+| where Source == "MSSQLSERVER"
+| where EventID in (33092, 33204)
+| project TimeGenerated, Computer, EventID, RenderedDescription
+```
+
+---
+
+### Failed login brute-force — burst detection
+
+```kql
+Event
+| where EventLog == "Application"
+| where Source == "MSSQLSERVER"
+| where EventID == 18456
+| summarize FailCount = count() by Computer, bin(TimeGenerated, 5m)
+| where FailCount > 10
+```
+
+---
+
+### High-privilege action hunt — role membership changes
+
+```kql
+Event
+| where EventLog == "Application"
+| where Source == "MSSQLSERVER"
+| where EventID == 33205
+| extend xml = parse_xml(EventData)
+| extend
+    action_id = tostring(xml.DataItem.EventData.action_id),
+    principal = tostring(xml.DataItem.EventData.server_principal_name),
+    target    = tostring(xml.DataItem.EventData.target_server_principal_name),
+    database  = tostring(xml.DataItem.EventData.database_name)
+| where action_id in ("ADDM", "DBRM", "GRT", "RVK", "DNY")
+| project TimeGenerated, Computer, action_id, principal, target, database
+| sort by TimeGenerated desc
+```
+
+---
+
+### Permission change summary — daily baseline
+
+```kql
+Event
+| where EventLog == "Application"
+| where Source == "MSSQLSERVER"
+| where EventID == 33205
+| extend xml = parse_xml(EventData)
+| extend
+    action_id = tostring(xml.DataItem.EventData.action_id),
+    succeeded = tostring(xml.DataItem.EventData.succeeded),
+    principal = tostring(xml.DataItem.EventData.server_principal_name),
+    database  = tostring(xml.DataItem.EventData.database_name)
+| where action_id in ("GRT", "RVK", "DNY", "ADDM", "DBRM")
+| summarize
+    EventCount = count(),
+    Principals = make_set(principal),
+    Databases  = make_set(database)
+    by action_id, bin(TimeGenerated, 1d)
+| sort by TimeGenerated desc, EventCount desc
+```
+
+---
+
+## References
+
+- [SQL Server Audit (Database Engine) — Microsoft Learn](https://learn.microsoft.com/en-us/sql/relational-databases/security/auditing/sql-server-audit-database-engine)
+- [SQL Server Audit action groups and actions](https://learn.microsoft.com/en-us/sql/relational-databases/security/auditing/sql-server-audit-action-groups-and-actions)
+- [sys.dm_audit_actions (Transact-SQL)](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-audit-actions-transact-sql)
+- [Collect Windows event log data with Azure Monitor Agent](https://learn.microsoft.com/en-us/azure/azure-monitor/agents/data-collection-windows-events)
